@@ -7,6 +7,10 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 HOST, PORT = "127.0.0.1", 1080
 
+# Адрес вашего Cloudflare Worker без https://, например "abc.name.workers.dev"
+WORKER = "shrill-morning-a4a3tgproxy.makson1039448.workers.dev"
+bad = {}  # маршрут -> сколько раз подряд не сработал
+
 DC_BY_IP = {
     "149.154.175.50": 1, "149.154.175.53": 1,
     "149.154.167.41": 2, "149.154.167.50": 2, "149.154.167.51": 2,
@@ -86,13 +90,28 @@ async def direct(reader, writer, host, port, first=b""):
         w.close()
 
 
-async def via_ws(reader, writer, init, dc, media, splitter):
+def routes(dc, media):
     name = f"kws{dc}{'-1' if media else ''}.web.telegram.org"
     extra = {"host": WS_IP[dc]} if dc in WS_IP else {}
-    async with websockets.connect(f"wss://{name}/apiws", subprotocols=["binary"],
-                                  max_size=None, open_timeout=10, **extra) as ws:
-        print(f"DC{dc}{' media' if media else ''}: WebSocket подключён")
-        await ws.send(init)
+    found = [("telegram", f"wss://{name}/apiws", extra)]
+    if WORKER:
+        found.append(("worker", f"wss://{WORKER}/?dc={dc}", {}))
+    return sorted(found, key=lambda r: bad.get(r[0], 0))
+
+
+async def via_ws(reader, writer, init, dc, media, splitter):
+    """Пробует маршруты по очереди. False, если ни один не подключился."""
+    for route, url, extra in routes(dc, media):
+        try:
+            ws = await websockets.connect(
+                url, subprotocols=["binary"] if route == "telegram" else None,
+                max_size=None, open_timeout=8, **extra)
+        except (OSError, asyncio.TimeoutError, websockets.InvalidHandshake) as e:
+            bad[route] = bad.get(route, 0) + 1
+            print(f"DC{dc}: маршрут {route} не вышел ({e})")
+            continue
+        print(f"DC{dc}: подключён через {route}")
+        got = False
 
         async def up():
             while data := await reader.read(65536):
@@ -100,11 +119,21 @@ async def via_ws(reader, writer, init, dc, media, splitter):
                     await ws.send(packet)
 
         async def down():
+            nonlocal got
             async for message in ws:
+                got = True
                 writer.write(message)
                 await writer.drain()
 
-        await run_both(up(), down())
+        try:
+            await ws.send(init)
+            await run_both(up(), down())
+        finally:
+            # подключился, но молчит: в следующий раз начать с другого маршрута
+            bad[route] = 0 if got else bad.get(route, 0) + 1
+            await ws.close()
+        return True
+    return False
 
 
 async def handle(reader, writer):
@@ -132,13 +161,8 @@ async def handle(reader, writer):
 
         first = await reader.readexactly(64)
         parsed = parse_init(first, host)
-        if parsed:
-            try:
-                await via_ws(reader, writer, *parsed)
-                return
-            except (OSError, asyncio.TimeoutError,
-                    websockets.InvalidHandshake) as e:
-                print(f"DC{parsed[1]}: WebSocket не вышел ({e}), пробую напрямую")
+        if parsed and await via_ws(reader, writer, *parsed):
+            return
         await direct(reader, writer, host, port, first)
     except (asyncio.IncompleteReadError, ConnectionError):
         pass
