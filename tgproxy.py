@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Локальный SOCKS5-прокси для Telegram: пускает трафик через WebSocket (TLS)."""
-import asyncio, ipaddress, socket, struct
+import asyncio, ipaddress, os, socket, struct, time
 
 import websockets
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -94,6 +94,8 @@ def routes(dc, media):
     name = f"kws{dc}{'-1' if media else ''}.web.telegram.org"
     extra = {"host": WS_IP[dc]} if dc in WS_IP else {}
     found = [("telegram", f"wss://{name}/apiws", extra)]
+    if extra:  # тот же адрес Telegram, но IP берётся из DNS
+        found.append(("telegram-dns", f"wss://{name}/apiws", {}))
     if WORKER:
         found.append(("worker", f"wss://{WORKER}/?dc={dc}", {}))
     return sorted(found, key=lambda r: bad.get(r[0], 0))
@@ -104,7 +106,7 @@ async def via_ws(reader, writer, init, dc, media, splitter):
     for route, url, extra in routes(dc, media):
         try:
             ws = await websockets.connect(
-                url, subprotocols=["binary"] if route == "telegram" else None,
+                url, subprotocols=["binary"] if route != "worker" else None,
                 max_size=None, open_timeout=8, **extra)
         except (OSError, asyncio.TimeoutError, websockets.InvalidHandshake) as e:
             bad[route] = bad.get(route, 0) + 1
@@ -134,6 +136,43 @@ async def via_ws(reader, writer, init, dc, media, splitter):
             await ws.close()
         return True
     return False
+
+
+async def probe(route, url, extra):
+    """Отправляет Telegram первый запрос протокола и замеряет время ответа."""
+    init = bytearray(os.urandom(64))
+    init[0] = 1
+    init[56:62] = TAGS[1] + struct.pack("<h", 2)
+    nonce = os.urandom(16)
+    msg = struct.pack("<IqqII", 40, 0, int(time.time()) << 32, 20, 0xBE7E8EF1) + nonce
+    back = bytes(init[8:56])[::-1]
+    enc = Cipher(algorithms.AES(bytes(init[8:40])), modes.CTR(bytes(init[40:56]))).encryptor()
+    dec = Cipher(algorithms.AES(back[:32]), modes.CTR(back[32:])).decryptor()
+    out = enc.update(bytes(init) + msg)
+    out = bytes(init[:56]) + out[56:]
+    start = time.monotonic()
+    async with websockets.connect(
+            url, subprotocols=["binary"] if route != "worker" else None,
+            open_timeout=8, **extra) as ws:
+        await ws.send(out)
+        got = b""
+        while len(got) < 44:
+            got += dec.update(await ws.recv())
+    if got[28:44] != nonce:
+        raise ValueError("неверный ответ")
+    return int((time.monotonic() - start) * 1000)
+
+
+async def check():
+    found = routes(2, False)
+    lines = [f"Маршрутов: {len(found)}"]
+    for route, url, extra in found:
+        try:
+            ms = await asyncio.wait_for(probe(route, url, extra), 12)
+            lines.append(f"{route}: работает, {ms} мс")
+        except Exception as e:
+            lines.append(f"{route}: не работает ({type(e).__name__})")
+    return "\n".join(lines)
 
 
 async def handle(reader, writer):
